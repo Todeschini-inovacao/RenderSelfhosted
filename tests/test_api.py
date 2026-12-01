@@ -234,7 +234,7 @@ def _capture_prompt(monkeypatch):
 
     prompts = []
 
-    def generate(image, prompt, scene_type, seed=None, negative_prompt=' '):
+    def generate(image, prompt, scene_type, seed=None, negative_prompt=' ', reference_images=None):
         prompts.append(prompt)
         return image
 
@@ -300,7 +300,7 @@ def _capture_negative(monkeypatch):
 
     negatives = []
 
-    def generate(image, prompt, scene_type, seed=None, negative_prompt=' '):
+    def generate(image, prompt, scene_type, seed=None, negative_prompt=' ', reference_images=None):
         negatives.append(negative_prompt)
         return image
 
@@ -324,3 +324,69 @@ def test_render_negative_prompt(client, monkeypatch, server_default, req_negativ
     resp = client.post('/render', json=body)
     assert resp.status_code == 200, resp.text
     assert negatives == [expected]
+
+
+def test_render_forwards_reference_images_resized(client, monkeypatch):
+    from server.main import state
+
+    received = []
+
+    def generate(image, prompt, scene_type, seed=None, negative_prompt=' ', reference_images=None):
+        received.append((image.size, [ref.size for ref in (reference_images or [])]))
+        return image
+
+    monkeypatch.setattr(settings, 'MAX_SIDE', 32)
+    monkeypatch.setattr(state.pipeline, 'generate', generate)
+
+    payload = {
+        'image': _png_b64((64, 48)),
+        'prompt': 'use color from image 2 and texture from image 3',
+        'referenceImages': [
+            f'data:image/png;base64,{_png_b64((64, 64), (200, 100, 50))}',
+            _png_b64((40, 20), (50, 180, 90)),
+        ],
+    }
+    resp = client.post('/render', json=payload)
+    assert resp.status_code == 200, resp.text
+    assert received == [((32, 24), [(32, 32), (32, 16)])]
+
+
+def test_render_invalid_reference_image(client):
+    payload = {
+        'image': _png_b64(),
+        'prompt': 'x',
+        'referenceImages': [_png_b64(), 'nao-e-base64!!'],
+    }
+    resp = client.post('/render', json=payload)
+    assert resp.status_code == 400
+    assert 'referência 3' in resp.json()['detail']
+
+
+def test_render_too_many_reference_images(client):
+    payload = {
+        'image': _png_b64(),
+        'prompt': 'x',
+        'referenceImages': [_png_b64() for _ in range(5)],
+    }
+    resp = client.post('/render', json=payload)
+    assert resp.status_code == 422
+
+
+@pytest.mark.parametrize('mode, description, extra, expected', [
+    ('strict', 'sofá curvo', 'luz quente de fim de tarde', f'{STRICT_PROMPT}\n\nluz quente de fim de tarde'),
+    ('strict', None, '   ', STRICT_PROMPT),
+    (
+        'strict_plus', 'sofá curvo', 'luz quente',
+        f'{STRICT_PROMPT}\n\nluz quente\n\n{SCENE_DESCRIPTION_PREFIX}sofá curvo',
+    ),
+    ('request', None, 'tom mais claro', 'prompt do Render\n\ntom mais claro'),
+])
+def test_render_extra_prompt_appended_after_base(client, monkeypatch, mode, description, extra, expected):
+    monkeypatch.setattr(settings, 'PROMPT_MODE', mode)
+    prompts = _capture_prompt(monkeypatch)
+    body = {'image': _png_b64(), 'prompt': 'prompt do Render', 'extraPrompt': extra}
+    if description is not None:
+        body['sceneDescription'] = description
+    resp = client.post('/render', json=body)
+    assert resp.status_code == 200, resp.text
+    assert prompts == [expected]

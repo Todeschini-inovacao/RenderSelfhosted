@@ -89,6 +89,12 @@ class RenderRequest(BaseModel):
     # Opcional: prompt negativo desta requisição (sobrescreve o NEGATIVE_PROMPT do servidor;
     # "" = neutro). Ignorado com Lightning, que roda sem CFG.
     negative_prompt: str | None = Field(None, alias='negativePrompt')
+    # Opcional: prompt adicional anexado depois do prompt padrão (inclusive em strict).
+    extra_prompt: str | None = Field(None, alias='extraPrompt')
+    # Opcional: imagens extras de referência (ex.: amostra de cor/acabamento) passadas ao
+    # Qwen-Image-Edit junto da imagem principal (`image 2`, `image 3`, ... no prompt).
+    # O modelo foi treinado para até 2-3 imagens no total; limite de 4 evita estourar VRAM/RoPE.
+    reference_images: list[str] = Field(default_factory=list, alias='referenceImages', max_length=4)
 
 
 class RenderResponse(BaseModel):
@@ -171,6 +177,14 @@ async def render(
     original_size = image.size  # a saída volta neste tamanho (OUTPUT_SIZE=original)
     image = image_io.limit_size(image, settings.MAX_SIDE)
 
+    reference_images = []
+    for idx, ref_raw in enumerate(req.reference_images, start=2):
+        try:
+            ref_img = await image_io.load_image(ref_raw)
+        except image_io.InvalidImageError as exc:
+            raise HTTPException(status_code=400, detail=f'Imagem de referência {idx} inválida: {exc}')
+        reference_images.append(image_io.limit_size(ref_img, settings.MAX_SIDE))
+
     t0 = time.monotonic()
     async with state.lock:
         t_start = time.monotonic()
@@ -186,10 +200,13 @@ async def render(
             output = await asyncio.to_thread(
                 state.pipeline.generate,
                 image,
-                resolve_prompt(req.prompt, settings, req.scene_description, req.prompt_mode),
+                resolve_prompt(
+                    req.prompt, settings, req.scene_description, req.prompt_mode, req.extra_prompt
+                ),
                 req.scene_type,
                 req.seed,
                 resolve_negative_prompt(req.negative_prompt, settings),
+                reference_images,
             )
             t_gen = time.monotonic()
             model_size = output.size
@@ -225,9 +242,10 @@ async def render(
     upload_ms = int((t_end - t_post) * 1000)
     elapsed_ms = int((t_end - t0) * 1000)
 
+    ref_info = f' (+{len(reference_images)} ref)' if reference_images else ''
     logger.info(
-        'Render ok: %s %dx%d em %d ms (fila %d, geração %d, pós %d, upload %d)',
-        req.scene_type, output.width, output.height, elapsed_ms,
+        'Render ok: %s%s %dx%d em %d ms (fila %d, geração %d, pós %d, upload %d)',
+        req.scene_type, ref_info, output.width, output.height, elapsed_ms,
         queue_ms, generate_ms, post_ms, upload_ms,
     )
     return RenderResponse(

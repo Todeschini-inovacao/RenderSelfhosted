@@ -69,6 +69,12 @@ def check_health(base_url: str, api_key: str | None = None) -> None:
         raise SystemExit(f"Servidor não está pronto (status={data.get('status')!r}).")
 
 
+def _to_data_uri(path: Path) -> str:
+    mime = mimetypes.guess_type(path.name)[0] or 'image/jpeg'
+    image_b64 = base64.b64encode(path.read_bytes()).decode('ascii')
+    return f'data:{mime};base64,{image_b64}'
+
+
 def render(
     base_url: str,
     api_key: str | None,
@@ -80,16 +86,22 @@ def render(
     seed: int | None = None,
     negative_prompt: str | None = None,
     prompt_mode: str | None = None,
+    ref_paths: list[Path] | None = None,
+    extra_prompt: str | None = None,
 ) -> dict:
-    print(f'== POST /render ({image_path.name})')
-    mime = mimetypes.guess_type(image_path.name)[0] or 'image/jpeg'
-    image_b64 = base64.b64encode(image_path.read_bytes()).decode('ascii')
-    body = {
-        'image': f'data:{mime};base64,{image_b64}',
+    refs = ref_paths or []
+    ref_label = f' + {len(refs)} ref ({", ".join(p.name for p in refs)})' if refs else ''
+    print(f'== POST /render ({image_path.name}{ref_label})')
+    body: dict = {
+        'image': _to_data_uri(image_path),
         'prompt': prompt,
         'sceneType': scene_type,
         'outputFormat': output_format,
     }
+    if refs:
+        body['referenceImages'] = [_to_data_uri(p) for p in refs]
+    if extra_prompt:
+        body['extraPrompt'] = extra_prompt
     if upscaler:
         body['upscaler'] = upscaler  # sobrescreve o UPSCALER do servidor (comparações)
     if seed is not None:
@@ -160,6 +172,14 @@ def main() -> None:
         '--prompt-mode', default=None, choices=['request', 'strict', 'strict_plus'],
         help='Sobrescreve o PROMPT_MODE do servidor (request = usa o --prompt)',
     )
+    parser.add_argument(
+        '--extra-prompt', default=None,
+        help='Texto adicional anexado depois do prompt padrão do servidor (inclusive em strict)',
+    )
+    parser.add_argument(
+        '--ref', action='append', type=Path, default=[], dest='refs',
+        help='Imagem de referência extra (pode repetir até 4x; vira image 2, image 3... no prompt)',
+    )
     parser.add_argument('--skip-health', action='store_true', help='Pula a checagem de /health antes de renderizar')
     args = parser.parse_args()
 
@@ -170,6 +190,9 @@ def main() -> None:
 
     if not args.image.exists():
         parser.error(f'Imagem ou pasta não encontrada: {args.image}')
+    for ref_path in args.refs:
+        if not ref_path.is_file():
+            parser.error(f'Imagem de referência não encontrada: {ref_path}')
 
     if not args.skip_health:
         check_health(base_url, api_key)
@@ -177,7 +200,8 @@ def main() -> None:
     if args.image.is_file():
         result = render(
             base_url, api_key, args.image, args.prompt, args.scene_type, args.output_format,
-            args.upscaler, args.seed, args.negative_prompt, args.prompt_mode,
+            args.upscaler, args.seed, args.negative_prompt, args.prompt_mode, args.refs,
+            args.extra_prompt,
         )
         out_path = args.out or args.image.with_name(f'{args.image.stem}_render.{args.output_format}')
         save_result(result['image'], out_path)
@@ -196,7 +220,8 @@ def main() -> None:
         try:
             result = render(
                 base_url, api_key, path, args.prompt, args.scene_type, args.output_format,
-                args.upscaler, args.seed, args.negative_prompt, args.prompt_mode,
+                args.upscaler, args.seed, args.negative_prompt, args.prompt_mode, args.refs,
+                args.extra_prompt,
             )
             save_result(result['image'], out_dir / f'{path.stem}.{args.output_format}')
         except SystemExit as exc:  # erros HTTP/conexão de uma imagem não param o lote

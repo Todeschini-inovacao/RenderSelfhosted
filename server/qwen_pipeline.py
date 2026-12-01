@@ -25,6 +25,7 @@ import torch
 from PIL import Image
 
 from server.config import Settings
+from server.pipeline import prompt_token_budget, target_dimensions, truncate_prompt
 
 logger = logging.getLogger('render-local')
 
@@ -112,7 +113,7 @@ def _resolve_cpu_offload(requested: str, vram_gb: float | None) -> bool:
 
 
 class QwenImageEditPipeline:
-    """Carrega Qwen-Image-Edit e gera renders a partir de uma imagem de referência."""
+    """Carrega Qwen-Image-Edit e gera renders a partir de uma ou mais imagens."""
 
     def __init__(self, settings: Settings):
         self._settings = settings
@@ -287,15 +288,34 @@ class QwenImageEditPipeline:
         scene_type: str,
         seed: int | None = None,
         negative_prompt: str = ' ',
+        reference_images: list[Image.Image] | None = None,
     ) -> Image.Image:
         if self._pipe is None:
             raise RuntimeError('Pipeline não carregado -- chame load() primeiro.')
+
+        refs = list(reference_images or [])
+        images = [image, *refs]
+
+        # Prompt longo demais (descrição de cena grande) estoura as posições de RoPE do
+        # transformer e o render falha -- corta o fim, que é a parte menos importante.
+        # Cada imagem de referência extra também entra na sequência de texto (~200 tokens).
+        max_tokens = prompt_token_budget(len(refs))
+        prompt, n_tokens = truncate_prompt(self._pipe.tokenizer, prompt, max_tokens=max_tokens)
+        if n_tokens > max_tokens:
+            logger.warning('Prompt com %d tokens cortado para %d', n_tokens, max_tokens)
 
         negative_prompt = negative_prompt.strip() or ' '
         # Lightning roda com true_cfg_scale=1: o pipeline pula o passo negativo, então o
         # prompt negativo não entra no cálculo. Avisa pra ninguém achar que ele está valendo.
         if self.lightning and negative_prompt != ' ':
             logger.warning('Prompt negativo ignorado: Lightning ativo (sem CFG)')
+
+        # Com referências extras, fixa width/height na proporção da imagem principal (image 1)
+        # para evitar que o pipeline herde a proporção da última referência (`image[-1]`).
+        size_kwargs = {}
+        if refs:
+            width, height = target_dimensions(image.size)
+            size_kwargs = {'width': width, 'height': height}
 
         # scene_type não é usado pelo Qwen-Image-Edit (o fal.ai também só usava isso pra
         # registro, não mandava pro modelo) -- mantido só pra bater com o Protocol/contrato
@@ -306,7 +326,7 @@ class QwenImageEditPipeline:
         # (e o pipeline pula o passo negativo, metade do custo por step).
         with torch.inference_mode():
             output = self._pipe(
-                image=[image],
+                image=images,
                 prompt=prompt,
                 negative_prompt=negative_prompt,
                 true_cfg_scale=1.0 if self.lightning else self._settings.GUIDANCE,
@@ -315,5 +335,6 @@ class QwenImageEditPipeline:
                 num_images_per_prompt=1,
                 # seed fixa = resultado reproduzível (comparações, QC); None = aleatório.
                 generator=None if seed is None else torch.Generator('cuda').manual_seed(seed),
+                **size_kwargs,
             )
         return output.images[0]

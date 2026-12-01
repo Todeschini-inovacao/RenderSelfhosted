@@ -122,8 +122,9 @@ SCENE_DESCRIPTION_PREFIX = (
 )
 
 
-# Teto da descrição (o encoder do Qwen não corta texto longo, só fica mais lento). Uma cena
-# grande analisada pelo Render fica na casa de 10-20k caracteres.
+# Teto da descrição em caracteres, só pra não carregar texto absurdo. O limite que vale é o
+# de tokens, aplicado no pipeline (server/pipeline.py, MAX_PROMPT_TOKENS ~ 14-17k caracteres
+# em inglês): acima dele o transformer do Qwen quebra, então o excesso é cortado lá.
 SCENE_DESCRIPTION_MAX_CHARS = 30000
 
 
@@ -132,14 +133,20 @@ def resolve_prompt(
     settings: 'Settings',
     scene_description: str | None = None,
     prompt_mode: str | None = None,
+    extra_prompt: str | None = None,
 ) -> str:
-    """Prompt que vai pro modelo, conforme PROMPT_MODE (ou prompt_mode, se a requisição mandar)."""
+    """Prompt que vai pro modelo, conforme PROMPT_MODE (ou prompt_mode, se a requisição mandar).
+
+    extra_prompt é anexado logo após o prompt base em qualquer modo (inclusive strict),
+    antes da scene_description (para não ser cortado caso a descrição seja muito longa).
+    """
     mode = prompt_mode or settings.PROMPT_MODE
+    extra = (extra_prompt or '').strip()
     description = (scene_description or '').strip()[:SCENE_DESCRIPTION_MAX_CHARS]
-    if mode == 'strict':
-        return STRICT_PROMPT
-    base = STRICT_PROMPT if mode == 'strict_plus' else request_prompt
-    if not description:
+    base = STRICT_PROMPT if mode in ('strict', 'strict_plus') else request_prompt
+    if extra:
+        base = f'{base}\n\n{extra}'
+    if mode == 'strict' or not description:
         return base
     return f'{base}\n\n{SCENE_DESCRIPTION_PREFIX}{description}'
 

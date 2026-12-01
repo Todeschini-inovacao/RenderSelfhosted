@@ -23,6 +23,7 @@ class MockPipeline:
         scene_type: str,
         seed: int | None = None,
         negative_prompt: str = ' ',
+        reference_images: list[Image.Image] | None = None,
     ) -> Image.Image:
         time.sleep(self.delay_s)
 
@@ -33,9 +34,10 @@ class MockPipeline:
         band_h = max(40, out.height // 10)
         draw.rectangle([(0, 0), (out.width, band_h)], fill=(220, 30, 30, 170))
         font = ImageFont.load_default(size=int(band_h * 0.6))
+        ref_tag = f' (+{len(reference_images)} ref)' if reference_images else ''
         draw.text(
             (band_h // 3, band_h // 2),
-            f'MOCK · {scene_type}',
+            f'MOCK · {scene_type}{ref_tag}',
             fill=(255, 255, 255, 255),
             font=font,
             anchor='lm',
